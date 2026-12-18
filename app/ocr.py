@@ -230,14 +230,10 @@ def _cluster_into_bubbles(boxes: list[OcrBox]) -> list[OcrBubble]:
     return [b for b in bubbles if b.text]
 
 
-def _sort_manga_reading_order(bubbles: list[OcrBubble]) -> list[OcrBubble]:
+def _sort_manga_reading_order(bubbles: list[OcrBubble], right_to_left: bool = True) -> list[OcrBubble]:
     """
-    Sort manga bubbles combining BOTH top-to-bottom panel flow AND right-to-left reading order:
-    1. If bubble A is clearly above bubble B (y2_A <= y1_B + tolerance), A comes before B.
-    2. If A and B share a horizontal band (Y overlaps):
-       - If their X ranges also overlap (stacked in the same column), higher Y comes first.
-       - Otherwise, larger X (right) comes before smaller X (left).
-    Uses topological ordering with tie-breaker (top-right first) so cycles never break sorting.
+    Sort bubbles combining top-to-bottom panel flow AND horizontal reading direction
+    (right-to-left for Japanese manga; left-to-right for Korean/English).
     """
     n = len(bubbles)
     if n <= 1:
@@ -270,19 +266,20 @@ def _sort_manga_reading_order(bubbles: list[OcrBubble]) -> list[OcrBubble]:
                         adj[j].add(i)
                         indeg[i] += 1
                 else:
-                    # Side-by-side -> right first (Japanese manga)
-                    if a.cx >= b.cx:
+                    # Side-by-side -> right first for Japanese, left first for Korean
+                    a_first = (a.cx >= b.cx) if right_to_left else (a.cx <= b.cx)
+                    if a_first:
                         adj[i].add(j)
                         indeg[j] += 1
                     else:
                         adj[j].add(i)
                         indeg[i] += 1
 
-    # Priority key when multiple nodes have indegree 0: top-right first
+    # Priority key when multiple nodes have indegree 0
     def _priority(idx: int) -> tuple[float, float]:
         b = bubbles[idx]
-        # Quantize Y into rough bands (180/1000) so right-to-left wins within the same row
-        return (round(b.y1 / 160.0), -b.cx)
+        x_key = -b.cx if right_to_left else b.cx
+        return (round(b.y1 / 160.0), x_key)
 
     remaining = set(range(n))
     result_indices: list[int] = []
@@ -361,7 +358,8 @@ class LocalMangaOCR:
                 raw_boxes.append(OcrBox(x1=x1, y1=y1, x2=x2, y2=y2, text=clean_txt, score=conf))
 
         bubbles = _cluster_into_bubbles(raw_boxes)
-        ordered = _sort_manga_reading_order(bubbles)
+        is_rtl = lang.lower() not in {"ko", "kr", "korean", "en", "english"}
+        ordered = _sort_manga_reading_order(bubbles, right_to_left=is_rtl)
         logger.info("Local OCR extracted %d lines -> %d ordered bubbles (lang=%s)", len(raw_boxes), len(ordered), lang)
         return cropped, ordered
 

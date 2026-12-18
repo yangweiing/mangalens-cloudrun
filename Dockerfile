@@ -15,8 +15,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Pre-download RapidOCR Japanese ONNX models into the image so Cloud Run runs 100% offline with fast startup
-RUN python -c "from rapidocr import RapidOCR, LangRec; RapidOCR(params={'Rec.lang_type': LangRec.JAPAN})"
+# Pre-download RapidOCR Japanese & Korean ONNX models so Cloud Run runs 100% offline with fast startup
+RUN python -c "from rapidocr import RapidOCR, LangRec; RapidOCR(params={'Rec.lang_type': LangRec.JAPAN}); RapidOCR(params={'Rec.lang_type': LangRec.KOREAN})"
 
 COPY glossary.json .
 COPY app ./app
