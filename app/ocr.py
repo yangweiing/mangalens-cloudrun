@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -321,21 +322,8 @@ class LocalMangaOCR:
             )
         return self._engines[key]
 
-    def extract_bubbles(self, image: Image.Image, lang: str = "ja") -> tuple[Image.Image, list[OcrBubble]]:
-        cropped = crop_black_bars(image)
-
-        # Downscale a temporary copy for fast CPU OCR (<=1280px long edge) while keeping `cropped` crisp for preview
-        ocr_img = cropped.convert("RGB")
-        cw, ch = ocr_img.size
-        longest = max(cw, ch)
-        if longest > 1280:
-            scale = 1280.0 / float(longest)
-            ocr_img = ocr_img.resize((max(1, int(cw * scale)), max(1, int(ch * scale))), Image.Resampling.LANCZOS)
-
-        img_w, img_h = ocr_img.size
-        img_np = np.array(ocr_img)
-
-        engine = self._get_engine(lang)
+    def _run_engine(self, img_np: np.ndarray, img_w: int, img_h: int, lang_key: str) -> tuple[list[OcrBox], float]:
+        engine = self._get_engine(lang_key)
         res = engine(img_np)
 
         raw_boxes: list[OcrBox] = []
@@ -357,11 +345,65 @@ class LocalMangaOCR:
                 y2 = float(np.max(pts[:, 1])) * 1000.0 / float(img_h)
                 raw_boxes.append(OcrBox(x1=x1, y1=y1, x2=x2, y2=y2, text=clean_txt, score=conf))
 
+        avg_score = (sum(b.score for b in raw_boxes) / len(raw_boxes)) if raw_boxes else 0.0
+        return raw_boxes, avg_score
+
+    def extract_bubbles(self, image: Image.Image, lang: str = "auto") -> tuple[Image.Image, list[OcrBubble], str]:
+        cropped = crop_black_bars(image)
+
+        # Downscale a temporary copy for fast CPU OCR (<=1280px long edge) while keeping `cropped` crisp for preview
+        ocr_img = cropped.convert("RGB")
+        cw, ch = ocr_img.size
+        longest = max(cw, ch)
+        if longest > 1280:
+            scale = 1280.0 / float(longest)
+            ocr_img = ocr_img.resize((max(1, int(cw * scale)), max(1, int(ch * scale))), Image.Resampling.LANCZOS)
+
+        img_w, img_h = ocr_img.size
+        img_np = np.array(ocr_img)
+        req_lang = (lang or "auto").strip().lower()
+
+        if req_lang in {"ko", "kr", "korean"}:
+            detected_lang = "ko"
+            raw_boxes, _ = self._run_engine(img_np, img_w, img_h, "ko")
+        elif req_lang in {"ja", "jp", "japanese"}:
+            detected_lang = "ja"
+            raw_boxes, _ = self._run_engine(img_np, img_w, img_h, "ja")
+        else:
+            # Smart auto-detect: run Japanese first (0 overhead for Japanese manga);
+            # if few/no Japanese kana or low confidence, also test Korean and pick the better match.
+            ja_boxes, ja_avg = self._run_engine(img_np, img_w, img_h, "ja")
+            ja_joined = "".join(b.text for b in ja_boxes)
+            kana_count = len(re.findall(r"[\u3040-\u309F\u30A0-\u30FF]", ja_joined))
+
+            if kana_count >= 3 and ja_avg >= 0.68:
+                detected_lang = "ja"
+                raw_boxes = ja_boxes
+            else:
+                ko_boxes, ko_avg = self._run_engine(img_np, img_w, img_h, "ko")
+                ko_joined = "".join(b.text for b in ko_boxes)
+                hangul_count = len(re.findall(r"[\uAC00-\uD7A3]", ko_joined))
+
+                if hangul_count >= 2 and (hangul_count > kana_count or ko_avg > ja_avg + 0.05):
+                    detected_lang = "ko"
+                    raw_boxes = ko_boxes
+                else:
+                    detected_lang = "ja"
+                    raw_boxes = ja_boxes
+                logger.info(
+                    "Auto-OCR language check: kana=%d (avg=%.2f), hangul=%d (avg=%.2f) -> picked %s",
+                    kana_count,
+                    ja_avg,
+                    hangul_count,
+                    ko_avg,
+                    detected_lang,
+                )
+
         bubbles = _cluster_into_bubbles(raw_boxes)
-        is_rtl = lang.lower() not in {"ko", "kr", "korean", "en", "english"}
+        is_rtl = detected_lang == "ja"
         ordered = _sort_manga_reading_order(bubbles, right_to_left=is_rtl)
-        logger.info("Local OCR extracted %d lines -> %d ordered bubbles (lang=%s)", len(raw_boxes), len(ordered), lang)
-        return cropped, ordered
+        logger.info("Local OCR extracted %d lines -> %d ordered bubbles (lang=%s)", len(raw_boxes), len(ordered), detected_lang)
+        return cropped, ordered, detected_lang
 
 
 def format_bubbles_for_llm(bubbles: list[OcrBubble]) -> str:

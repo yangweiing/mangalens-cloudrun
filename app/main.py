@@ -438,12 +438,14 @@ async def translate_screenshot(
         )
 
     cropped_image: Image.Image | None = None
+    detected_lang = effective_lang
     try:
         if use_local_ocr:
             assert raw_bytes is not None
             image = _decode_image(raw_bytes)
             ocr = _get_ocr()
-            cropped_image, bubbles = ocr.extract_bubbles(image, lang=effective_lang)
+            cropped_image, bubbles, detected_lang = ocr.extract_bubbles(image, lang=effective_lang)
+            ocr_source = f"local-rapidocr-{detected_lang}"
             ocr_block = format_bubbles_for_llm(bubbles)
             has_positions = True
         else:
@@ -521,7 +523,7 @@ async def translate_screenshot_json(
     translator = _get_translator()
     if raw_bytes is not None:
         image = _decode_image(raw_bytes)
-        _, bubbles = _get_ocr().extract_bubbles(image, lang=effective_lang)
+        _, bubbles, _ = _get_ocr().extract_bubbles(image, lang=effective_lang)
         ocr_block = format_bubbles_for_llm(bubbles)
         result = translator.translate_text(ocr_block, mode=effective_mode, use_context=context, has_positions=True)
     else:

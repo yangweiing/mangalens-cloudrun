@@ -58,7 +58,7 @@ bash deploy.sh
 1. **截屏**（Take Screenshot）
 2. **转换图像**（推荐提速：把 `截屏` 转为 `JPEG`，展开质量拉到 75%，上传体积缩小 15 倍、快 2 秒）
 3. **获取 URL 内容**（Get Contents of URL）
-   - **URL**：填入 `https://你的服务域名/translate`（韩文漫画可加 `?lang=ko`）
+   - **URL**：填入 `https://你的服务域名/translate`（自动识别日语/韩语并匹配对应阅读顺序，无需手动切换）
    - 点开 **`>`** 展开：
      - **方法**：`POST`
      - **请求头**：键填 `X-Access-Token`，文本填你设置的密钥
