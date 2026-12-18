@@ -1,0 +1,361 @@
+from __future__ import annotations
+
+import logging
+from collections import defaultdict
+from dataclasses import dataclass
+
+import numpy as np
+from PIL import Image
+from rapidocr import LangRec, RapidOCR
+
+logger = logging.getLogger("mangalens.ocr")
+
+
+@dataclass
+class OcrBox:
+    x1: float  # 0..1000 normalized
+    y1: float
+    x2: float
+    y2: float
+    text: str
+    score: float
+
+    @property
+    def w(self) -> float:
+        return max(1.0, self.x2 - self.x1)
+
+    @property
+    def h(self) -> float:
+        return max(1.0, self.y2 - self.y1)
+
+    @property
+    def cx(self) -> float:
+        return (self.x1 + self.x2) / 2.0
+
+    @property
+    def cy(self) -> float:
+        return (self.y1 + self.y2) / 2.0
+
+    @property
+    def is_vertical(self) -> bool:
+        return self.h > self.w * 1.15
+
+
+@dataclass
+class OcrBubble:
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    text: str
+    is_vertical: bool
+
+    @property
+    def cx(self) -> float:
+        return (self.x1 + self.x2) / 2.0
+
+    @property
+    def cy(self) -> float:
+        return (self.y1 + self.y2) / 2.0
+
+    @property
+    def w(self) -> float:
+        return max(1.0, self.x2 - self.x1)
+
+    @property
+    def h(self) -> float:
+        return max(1.0, self.y2 - self.y1)
+
+    @property
+    def position_label(self) -> str:
+        col = "左" if self.cx < 333 else ("中" if self.cx < 667 else "右")
+        row = "上" if self.cy < 333 else ("中" if self.cy < 667 else "下")
+        if col == "中" and row == "中":
+            return "正中"
+        return f"{col}{row}"
+
+
+def crop_black_bars(image: Image.Image) -> Image.Image:
+    """Trim pure-black X app top status bar and bottom reply bar before OCR & split preview."""
+    rgb = image.convert("RGB")
+    arr = np.asarray(rgb)
+    h, w = arr.shape[:2]
+    if h < 200:
+        return rgb
+
+    row_mean = arr.mean(axis=(1, 2))
+    non_black = np.where(row_mean > 22)[0]
+    if len(non_black) == 0:
+        return rgb
+
+    top_y = int(non_black[0])
+    bot_y = int(non_black[-1])
+
+    # Jump past iPhone status bar (top 0..8%) + black gap to actual manga top edge
+    search_limit = int(h * 0.25)
+    dark_rows_top = np.where(row_mean[:search_limit] < 16)[0]
+    if len(dark_rows_top) > 10:
+        last_dark_top = int(dark_rows_top[-1])
+        bright_after = np.where(row_mean[last_dark_top:] > 28)[0]
+        if len(bright_after) > 0:
+            candidate_top = last_dark_top + int(bright_after[0])
+            if candidate_top < int(h * 0.30):
+                top_y = candidate_top
+
+    # Jump past bottom X action/reply bar if separated by a dark gap
+    bot_search_start = int(h * 0.68)
+    dark_rows_bot = np.where(row_mean[bot_search_start:] < 16)[0]
+    if len(dark_rows_bot) > 10:
+        first_dark_bot = bot_search_start + int(dark_rows_bot[0])
+        if first_dark_bot - top_y >= int(h * 0.35):
+            bot_y = first_dark_bot
+
+    top_y = max(0, top_y - 4)
+    bot_y = min(h, bot_y + 4)
+    if (bot_y - top_y) >= int(h * 0.35):
+        return rgb.crop((0, top_y, w, bot_y))
+    return rgb
+
+
+def _should_merge(a: OcrBox, b: OcrBox) -> bool:
+    """Decide whether two adjacent OCR line boxes belong to the same manga speech bubble."""
+    # Vertical manga columns side-by-side inside one speech bubble
+    if a.is_vertical and b.is_vertical:
+        y_overlap = min(a.y2, b.y2) - max(a.y1, b.y1)
+        min_h = min(a.h, b.h)
+        horiz_gap = max(a.x1 - b.x2, b.x1 - a.x2, 0.0)
+        avg_w = (a.w + b.w) / 2.0
+        # Side-by-side columns in the same bubble
+        if y_overlap > -0.25 * min_h and horiz_gap <= max(avg_w * 1.35, 22.0):
+            # Avoid merging two completely different-height columns across panels
+            if max(a.h, b.h) <= min_h * 2.8:
+                return True
+        # Two vertical fragments of the exact same column (stacked)
+        x_overlap = min(a.x2, b.x2) - max(a.x1, b.x1)
+        vert_gap = max(a.y1 - b.y2, b.y1 - a.y2, 0.0)
+        if x_overlap > 0.35 * min(a.w, b.w) and vert_gap <= max(avg_w * 1.2, 18.0):
+            return True
+        return False
+
+    # Horizontal text lines stacked inside one bubble or tweet paragraph
+    if (not a.is_vertical) and (not b.is_vertical):
+        x_overlap = min(a.x2, b.x2) - max(a.x1, b.x1)
+        min_w = min(a.w, b.w)
+        vert_gap = max(a.y1 - b.y2, b.y1 - a.y2, 0.0)
+        avg_h = (a.h + b.h) / 2.0
+        if x_overlap > -0.2 * min_w and vert_gap <= max(avg_h * 1.15, 20.0):
+            return True
+        return False
+
+    # One tiny single-char box (e.g. "？" or "♡") right next to a vertical column
+    horiz_gap = max(a.x1 - b.x2, b.x1 - a.x2, 0.0)
+    vert_gap = max(a.y1 - b.y2, b.y1 - a.y2, 0.0)
+    smaller = min(a.w, a.h, b.w, b.h)
+    if horiz_gap <= max(smaller * 1.1, 16.0) and vert_gap <= max(smaller * 1.1, 16.0):
+        return True
+    return False
+
+
+def _cluster_into_bubbles(boxes: list[OcrBox]) -> list[OcrBubble]:
+    n = len(boxes)
+    if n == 0:
+        return []
+
+    parent = list(range(n))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(i: int, j: int) -> None:
+        ri, rj = find(i), find(j)
+        if ri != rj:
+            parent[ri] = rj
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            if _should_merge(boxes[i], boxes[j]):
+                union(i, j)
+
+    groups: dict[int, list[OcrBox]] = defaultdict(list)
+    for i, box in enumerate(boxes):
+        groups[find(i)].append(box)
+
+    bubbles: list[OcrBubble] = []
+    for members in groups.values():
+        vert_count = sum(1 for m in members if m.is_vertical)
+        is_vert = vert_count >= len(members) / 2.0
+
+        if is_vert:
+            # Inside a Japanese vertical bubble: right-to-left columns, top-to-bottom within same column
+            avg_col_w = sum(m.w for m in members) / len(members)
+            col_tol = max(avg_col_w * 0.55, 10.0)
+            # Group into columns by X center
+            members_by_x = sorted(members, key=lambda m: -m.cx)
+            cols: list[list[OcrBox]] = []
+            for m in members_by_x:
+                placed = False
+                for col in cols:
+                    col_cx = sum(c.cx for c in col) / len(col)
+                    if abs(m.cx - col_cx) <= col_tol:
+                        col.append(m)
+                        placed = True
+                        break
+                if not placed:
+                    cols.append([m])
+            cols.sort(key=lambda col: -(sum(c.cx for c in col) / len(col)))
+            ordered_texts: list[str] = []
+            for col in cols:
+                col.sort(key=lambda c: c.cy)
+                ordered_texts.append("".join(c.text for c in col))
+            merged_text = "".join(ordered_texts)
+        else:
+            # Horizontal text: top-to-bottom, left-to-right
+            members.sort(key=lambda m: (round(m.cy / 15.0), m.cx))
+            merged_text = " ".join(m.text for m in members)
+
+        bubbles.append(
+            OcrBubble(
+                x1=min(m.x1 for m in members),
+                y1=min(m.y1 for m in members),
+                x2=max(m.x2 for m in members),
+                y2=max(m.y2 for m in members),
+                text=merged_text.strip(),
+                is_vertical=is_vert,
+            )
+        )
+
+    return [b for b in bubbles if b.text]
+
+
+def _sort_manga_reading_order(bubbles: list[OcrBubble]) -> list[OcrBubble]:
+    """
+    Sort manga bubbles combining BOTH top-to-bottom panel flow AND right-to-left reading order:
+    1. If bubble A is clearly above bubble B (y2_A <= y1_B + tolerance), A comes before B.
+    2. If A and B share a horizontal band (Y overlaps):
+       - If their X ranges also overlap (stacked in the same column), higher Y comes first.
+       - Otherwise, larger X (right) comes before smaller X (left).
+    Uses topological ordering with tie-breaker (top-right first) so cycles never break sorting.
+    """
+    n = len(bubbles)
+    if n <= 1:
+        return bubbles
+
+    adj: list[set[int]] = [set() for _ in range(n)]
+    indeg = [0] * n
+
+    for i in range(n):
+        a = bubbles[i]
+        for j in range(i + 1, n):
+            b = bubbles[j]
+            # Clear vertical separation (different horizontal panel tiers)
+            if a.y2 <= b.y1 + 20.0:
+                adj[i].add(j)
+                indeg[j] += 1
+            elif b.y2 <= a.y1 + 20.0:
+                adj[j].add(i)
+                indeg[i] += 1
+            else:
+                # Same horizontal band (Y overlaps)
+                x_overlap = min(a.x2, b.x2) - max(a.x1, b.x1)
+                min_w = min(a.w, b.w)
+                if x_overlap > 0.25 * min_w:
+                    # Stacked vertically in the same column -> top first
+                    if a.cy <= b.cy:
+                        adj[i].add(j)
+                        indeg[j] += 1
+                    else:
+                        adj[j].add(i)
+                        indeg[i] += 1
+                else:
+                    # Side-by-side -> right first (Japanese manga)
+                    if a.cx >= b.cx:
+                        adj[i].add(j)
+                        indeg[j] += 1
+                    else:
+                        adj[j].add(i)
+                        indeg[i] += 1
+
+    # Priority key when multiple nodes have indegree 0: top-right first
+    def _priority(idx: int) -> tuple[float, float]:
+        b = bubbles[idx]
+        # Quantize Y into rough bands (180/1000) so right-to-left wins within the same row
+        return (round(b.y1 / 160.0), -b.cx)
+
+    remaining = set(range(n))
+    result_indices: list[int] = []
+
+    while remaining:
+        ready = [idx for idx in remaining if indeg[idx] == 0]
+        if ready:
+            pick = min(ready, key=_priority)
+        else:
+            # Break any rare geometric cycle gracefully using top-right priority
+            pick = min(remaining, key=_priority)
+        remaining.remove(pick)
+        result_indices.append(pick)
+        for nxt in adj[pick]:
+            if nxt in remaining:
+                indeg[nxt] = max(0, indeg[nxt] - 1)
+
+    return [bubbles[i] for i in result_indices]
+
+
+class LocalMangaOCR:
+    """Runs 100% locally inside the Cloud Run container (zero images ever sent to external AI)."""
+
+    def __init__(self) -> None:
+        self._engines: dict[str, RapidOCR] = {}
+
+    def _get_engine(self, lang: str = "ja") -> RapidOCR:
+        key = lang.lower()
+        if key not in self._engines:
+            lang_enum = LangRec.KOREAN if key in {"ko", "kr", "korean"} else LangRec.JAPAN
+            logger.info("Initializing RapidOCR local engine (lang=%s)...", lang_enum)
+            self._engines[key] = RapidOCR(params={"Rec.lang_type": lang_enum})
+        return self._engines[key]
+
+    def extract_bubbles(self, image: Image.Image, lang: str = "ja") -> tuple[Image.Image, list[OcrBubble]]:
+        cropped = crop_black_bars(image)
+        img_w, img_h = cropped.size
+        img_np = np.array(cropped.convert("RGB"))
+
+        engine = self._get_engine(lang)
+        res = engine(img_np)
+
+        raw_boxes: list[OcrBox] = []
+        boxes = getattr(res, "boxes", None)
+        txts = getattr(res, "txts", None)
+        scores = getattr(res, "scores", None)
+
+        if boxes is not None and txts is not None:
+            score_list = list(scores) if scores is not None else [1.0] * len(txts)
+            for poly, txt, sc in zip(boxes, txts, score_list):
+                clean_txt = str(txt or "").strip()
+                conf = float(sc) if sc is not None else 1.0
+                if not clean_txt or conf < 0.42:
+                    continue
+                pts = np.asarray(poly, dtype=np.float32)
+                x1 = float(np.min(pts[:, 0])) * 1000.0 / float(img_w)
+                y1 = float(np.min(pts[:, 1])) * 1000.0 / float(img_h)
+                x2 = float(np.max(pts[:, 0])) * 1000.0 / float(img_w)
+                y2 = float(np.max(pts[:, 1])) * 1000.0 / float(img_h)
+                raw_boxes.append(OcrBox(x1=x1, y1=y1, x2=x2, y2=y2, text=clean_txt, score=conf))
+
+        bubbles = _cluster_into_bubbles(raw_boxes)
+        ordered = _sort_manga_reading_order(bubbles)
+        logger.info("Local OCR extracted %d lines -> %d ordered bubbles (lang=%s)", len(raw_boxes), len(ordered), lang)
+        return cropped, ordered
+
+
+def format_bubbles_for_llm(bubbles: list[OcrBubble]) -> str:
+    """Serialize ordered bubbles + numeric positions as plain text for Gemini (ZERO images)."""
+    lines: list[str] = []
+    for idx, b in enumerate(bubbles, start=1):
+        cx_pct = int(round(b.cx / 10.0))
+        cy_pct = int(round(b.cy / 10.0))
+        orient = "竖排" if b.is_vertical else "横排"
+        lines.append(f"[气泡{idx} | 位置:{b.position_label} X:{cx_pct}% Y:{cy_pct}% | {orient}] {b.text}")
+    return "\n".join(lines)
