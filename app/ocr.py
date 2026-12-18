@@ -319,8 +319,17 @@ class LocalMangaOCR:
 
     def extract_bubbles(self, image: Image.Image, lang: str = "ja") -> tuple[Image.Image, list[OcrBubble]]:
         cropped = crop_black_bars(image)
-        img_w, img_h = cropped.size
-        img_np = np.array(cropped.convert("RGB"))
+
+        # Downscale a temporary copy for fast CPU OCR (<=1280px long edge) while keeping `cropped` crisp for preview
+        ocr_img = cropped.convert("RGB")
+        cw, ch = ocr_img.size
+        longest = max(cw, ch)
+        if longest > 1280:
+            scale = 1280.0 / float(longest)
+            ocr_img = ocr_img.resize((max(1, int(cw * scale)), max(1, int(ch * scale))), Image.Resampling.LANCZOS)
+
+        img_w, img_h = ocr_img.size
+        img_np = np.array(ocr_img)
 
         engine = self._get_engine(lang)
         res = engine(img_np)

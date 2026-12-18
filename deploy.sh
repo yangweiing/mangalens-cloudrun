@@ -51,7 +51,7 @@ gcloud run deploy "${SERVICE_NAME}" \
   --platform managed \
   --allow-unauthenticated \
   --memory 2Gi \
-  --cpu 1 \
+  --cpu 2 \
   --timeout 60 \
   --concurrency 8 \
   --min-instances 0 \
