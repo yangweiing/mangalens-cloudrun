@@ -314,7 +314,14 @@ class LocalMangaOCR:
         if key not in self._engines:
             lang_enum = LangRec.KOREAN if key in {"ko", "kr", "korean"} else LangRec.JAPAN
             logger.info("Initializing RapidOCR local engine (lang=%s)...", lang_enum)
-            self._engines[key] = RapidOCR(params={"Rec.lang_type": lang_enum})
+            self._engines[key] = RapidOCR(
+                params={
+                    "Rec.lang_type": lang_enum,
+                    "Det.thresh": 0.25,
+                    "Det.box_thresh": 0.32,
+                    "Det.unclip_ratio": 1.8,
+                }
+            )
         return self._engines[key]
 
     def extract_bubbles(self, image: Image.Image, lang: str = "ja") -> tuple[Image.Image, list[OcrBubble]]:
@@ -344,7 +351,7 @@ class LocalMangaOCR:
             for poly, txt, sc in zip(boxes, txts, score_list):
                 clean_txt = str(txt or "").strip()
                 conf = float(sc) if sc is not None else 1.0
-                if not clean_txt or conf < 0.42:
+                if not clean_txt or conf < 0.25:
                     continue
                 pts = np.asarray(poly, dtype=np.float32)
                 x1 = float(np.min(pts[:, 0])) * 1000.0 / float(img_w)
