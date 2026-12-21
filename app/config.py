@@ -26,7 +26,7 @@ class Settings:
 
     access_token: str = field(default_factory=lambda: os.getenv("ACCESS_TOKEN", "").strip())
     default_mode: str = field(default_factory=lambda: os.getenv("DEFAULT_MODE", "manga").strip().lower())
-    default_lang: str = field(default_factory=lambda: os.getenv("DEFAULT_LANG", "auto").strip().lower())
+    default_lang: str = field(default_factory=lambda: os.getenv("DEFAULT_LANG", "ja").strip().lower())
     output_format: str = field(default_factory=lambda: os.getenv("OUTPUT_FORMAT", "split").strip().lower())
     context_window: int = field(default_factory=lambda: int(os.getenv("CONTEXT_WINDOW", "5")))
     cache_size: int = field(default_factory=lambda: int(os.getenv("CACHE_SIZE", "30")))
