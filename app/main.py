@@ -17,7 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Res
 from PIL import Image, ImageOps
 
 from app.config import settings
-from app.ocr import LocalMangaOCR, crop_black_bars, format_bubbles_for_llm
+from app.ocr import LocalMangaOCR, format_bubbles_for_llm
 from app.translator import DialogueItem, GeminiTextTranslator
 
 pillow_heif.register_heif_opener()

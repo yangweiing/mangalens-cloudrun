@@ -349,10 +349,10 @@ class LocalMangaOCR:
         return raw_boxes, avg_score
 
     def extract_bubbles(self, image: Image.Image, lang: str = "auto") -> tuple[Image.Image, list[OcrBubble], str]:
-        cropped = crop_black_bars(image)
+        full_img = image.convert("RGB")
 
-        # Downscale a temporary copy for fast CPU OCR (<=1280px long edge) while keeping `cropped` crisp for preview
-        ocr_img = cropped.convert("RGB")
+        # Downscale a temporary copy for fast CPU OCR (<=1280px long edge) while keeping `full_img` crisp for preview
+        ocr_img = full_img
         cw, ch = ocr_img.size
         longest = max(cw, ch)
         if longest > 1280:
@@ -403,7 +403,7 @@ class LocalMangaOCR:
         is_rtl = detected_lang == "ja"
         ordered = _sort_manga_reading_order(bubbles, right_to_left=is_rtl)
         logger.info("Local OCR extracted %d lines -> %d ordered bubbles (lang=%s)", len(raw_boxes), len(ordered), detected_lang)
-        return cropped, ordered, detected_lang
+        return full_img, ordered, detected_lang
 
 
 def format_bubbles_for_llm(bubbles: list[OcrBubble]) -> str:
