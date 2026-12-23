@@ -1,0 +1,59 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'android/**'
+      - '.github/workflows/build-android-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build APK
+        working-directory: android
+        run: gradle assembleRelease --stacktrace
+
+      - name: Rename APK
+        run: |
+          cp android/app/build/outputs/apk/release/app-release.apk MangaLens-Android.apk
+          ls -lh MangaLens-Android.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MangaLens-Android-APK
+          path: MangaLens-Android.apk
+
+      - name: Publish Latest APK Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-latest
+          name: MangaLens Android 悬浮球最新版
+          body: |
+            安卓悬浮球极简版 APK（点击即下）：
+            - 在 X / 推特里点屏幕边上的「译」字悬浮球自动截屏翻译
+            - 翻译条默认浮在屏幕**上半部分**，半透明、可拖动、可滚动、点外面自动收起
+            - 只需填一次云端服务地址和密码，无需配置 MacroDroid
+          files: MangaLens-Android.apk
+          make_latest: true
