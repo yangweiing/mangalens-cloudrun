@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import base64
+import io
 import logging
 import re
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 
+import httpx
 import numpy as np
 from PIL import Image
 from rapidocr import LangRec, RapidOCR
@@ -403,6 +407,121 @@ class LocalMangaOCR:
         is_rtl = detected_lang == "ja"
         ordered = _sort_manga_reading_order(bubbles, right_to_left=is_rtl)
         logger.info("Local OCR extracted %d lines -> %d ordered bubbles (lang=%s)", len(raw_boxes), len(ordered), detected_lang)
+        return full_img, ordered, detected_lang
+
+
+class CloudVisionOCR:
+    """
+    Google Cloud Vision DOCUMENT_TEXT_DETECTION OCR (enterprise traditional OCR, not generative AI).
+    Uses Cloud Run's built-in metadata server token (no extra API key needed).
+    """
+
+    METADATA_TOKEN_URL = (
+        "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+    )
+    VISION_ANNOTATE_URL = "https://vision.googleapis.com/v1/images:annotate"
+
+    def __init__(self) -> None:
+        self._token: str = ""
+        self._token_expiry: float = 0.0
+
+    def _get_access_token(self) -> str:
+        now = time.time()
+        if self._token and now < self._token_expiry - 60:
+            return self._token
+        resp = httpx.get(
+            self.METADATA_TOKEN_URL,
+            headers={"Metadata-Flavor": "Google"},
+            timeout=5.0,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        self._token = str(data["access_token"])
+        self._token_expiry = now + float(data.get("expires_in", 300))
+        return self._token
+
+    def extract_bubbles(self, image: Image.Image, lang: str = "ja") -> tuple[Image.Image, list[OcrBubble], str]:
+        full_img = image.convert("RGB")
+        img_w, img_h = full_img.size
+
+        # Compress slightly for ultra-fast Vision upload while keeping text razor sharp
+        ocr_img = full_img
+        longest = max(img_w, img_h)
+        if longest > 1600:
+            scale = 1600.0 / float(longest)
+            ocr_img = ocr_img.resize((max(1, int(img_w * scale)), max(1, int(img_h * scale))), Image.Resampling.LANCZOS)
+        ow, oh = ocr_img.size
+
+        buf = io.BytesIO()
+        ocr_img.save(buf, format="JPEG", quality=88, optimize=True)
+        img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        token = self._get_access_token()
+        payload = {
+            "requests": [
+                {
+                    "image": {"content": img_b64},
+                    "features": [{"type": "DOCUMENT_TEXT_DETECTION"}],
+                    "imageContext": {"languageHints": ["ja", "ko", "en"]},
+                }
+            ]
+        }
+
+        resp = httpx.post(
+            self.VISION_ANNOTATE_URL,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=20.0,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+
+        responses = data.get("responses") or []
+        if not responses:
+            return full_img, [], "ja"
+        first = responses[0]
+        if "error" in first:
+            raise RuntimeError(f"Cloud Vision API error: {first['error']}")
+
+        fta = first.get("fullTextAnnotation") or {}
+        pages = fta.get("pages") or []
+        bubbles: list[OcrBubble] = []
+
+        for page in pages:
+            for block in page.get("blocks") or []:
+                for para in block.get("paragraphs") or []:
+                    words_text: list[str] = []
+                    for word in para.get("words") or []:
+                        syms = "".join(str(s.get("text", "")) for s in (word.get("symbols") or []))
+                        if syms:
+                            words_text.append(syms)
+                    text = "".join(words_text).strip()
+                    if not text:
+                        continue
+
+                    verts = (para.get("boundingBox") or {}).get("vertices") or []
+                    xs = [float(v.get("x", 0)) for v in verts]
+                    ys = [float(v.get("y", 0)) for v in verts]
+                    if not xs or not ys:
+                        continue
+                    x1 = max(0.0, min(1000.0, min(xs) * 1000.0 / float(ow)))
+                    y1 = max(0.0, min(1000.0, min(ys) * 1000.0 / float(oh)))
+                    x2 = max(x1 + 1.0, min(1000.0, max(xs) * 1000.0 / float(ow)))
+                    y2 = max(y1 + 1.0, min(1000.0, max(ys) * 1000.0 / float(oh)))
+                    is_vert = (y2 - y1) > (x2 - x1) * 1.15
+                    bubbles.append(OcrBubble(x1=x1, y1=y1, x2=x2, y2=y2, text=text, is_vertical=is_vert))
+
+        joined = "".join(b.text for b in bubbles)
+        hangul_cnt = len(re.findall(r"[\uAC00-\uD7A3]", joined))
+        kana_cnt = len(re.findall(r"[\u3040-\u309F\u30A0-\u30FF]", joined))
+        req = (lang or "ja").strip().lower()
+        if req in {"ko", "kr", "korean"} or (hangul_cnt >= 2 and hangul_cnt > kana_cnt):
+            detected_lang = "ko"
+        else:
+            detected_lang = "ja"
+
+        ordered = _sort_manga_reading_order(bubbles, right_to_left=(detected_lang == "ja"))
+        logger.info("Cloud Vision OCR extracted %d bubbles (lang=%s)", len(ordered), detected_lang)
         return full_img, ordered, detected_lang
 
 

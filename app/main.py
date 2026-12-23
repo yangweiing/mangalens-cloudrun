@@ -17,7 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Res
 from PIL import Image, ImageOps
 
 from app.config import settings
-from app.ocr import LocalMangaOCR, format_bubbles_for_llm
+from app.ocr import CloudVisionOCR, LocalMangaOCR, format_bubbles_for_llm
 from app.translator import DialogueItem, GeminiTextTranslator
 
 pillow_heif.register_heif_opener()
@@ -27,7 +27,7 @@ logger = logging.getLogger("mangalens")
 
 app = FastAPI(title="MangaLens Cloud Run", version="3.0.0")
 
-_ocr_engine: LocalMangaOCR | None = None
+_ocr_engine: LocalMangaOCR | CloudVisionOCR | None = None
 _translator: GeminiTextTranslator | None = None
 _response_cache: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
 
@@ -37,10 +37,13 @@ CIRCLED_NUMS = [
 ]
 
 
-def _get_ocr() -> LocalMangaOCR:
+def _get_ocr() -> LocalMangaOCR | CloudVisionOCR:
     global _ocr_engine
     if _ocr_engine is None:
-        _ocr_engine = LocalMangaOCR()
+        if settings.ocr_engine in {"vision", "cloud-vision", "google-vision"}:
+            _ocr_engine = CloudVisionOCR()
+        else:
+            _ocr_engine = LocalMangaOCR()
     return _ocr_engine
 
 
@@ -367,9 +370,10 @@ def _build_split_html(cropped_image: Image.Image, items: list[DialogueItem]) -> 
 @app.get("/health")
 async def health() -> dict[str, str]:
     default_out = (os.getenv("OUTPUT_FORMAT") or settings.output_format).strip().lower()
+    ocr_label = "cloud-vision" if settings.ocr_engine in {"vision", "cloud-vision", "google-vision"} else "local-rapidocr"
     return {
         "status": "ok",
-        "ocr": "local-rapidocr",
+        "ocr": ocr_label,
         "translator": "gemini-text-only",
         "model": settings.gemini_model,
         "output": default_out,
@@ -420,7 +424,8 @@ async def translate_screenshot(
     # Prefer local RapidOCR whenever an image is provided (gives exact bubble coordinates + manga reading order!).
     # Fall back to client_ocr_text only when no image is sent.
     use_local_ocr = raw_bytes is not None
-    ocr_source = f"local-rapidocr-{effective_lang}" if use_local_ocr else "client-text"
+    ocr_prefix = "cloud-vision" if settings.ocr_engine in {"vision", "cloud-vision", "google-vision"} else "local-rapidocr"
+    ocr_source = f"{ocr_prefix}-{effective_lang}" if use_local_ocr else "client-text"
 
     hasher = hashlib.sha256()
     if raw_bytes:
@@ -445,7 +450,7 @@ async def translate_screenshot(
             image = _decode_image(raw_bytes)
             ocr = _get_ocr()
             cropped_image, bubbles, detected_lang = ocr.extract_bubbles(image, lang=effective_lang)
-            ocr_source = f"local-rapidocr-{detected_lang}"
+            ocr_source = f"{ocr_prefix}-{detected_lang}"
             ocr_block = format_bubbles_for_llm(bubbles)
             has_positions = True
         else:
